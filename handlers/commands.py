@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import random
+import time
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
 from aiogram import Bot, F, Router
-from aiogram.types import Message, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from database import Database
 from keyboards import child_remove_keyboard, proposal_keyboard, store_keyboard
@@ -23,7 +24,6 @@ from utils import (
     is_admin,
     is_creator,
     load_adventures,
-    load_questions,
     parse_card_caption,
     parse_command,
     parse_datetime,
@@ -31,22 +31,233 @@ from utils import (
 )
 
 router = Router(name="commands")
-BASE_DATA = Path(__file__).resolve().parents[1] / "data"
-ADVENTURES = load_adventures(BASE_DATA / "adventures.json")
-CONFESSION_FALLBACK = [f"Вопрос #{i}: расскажи самый странный, смешной или личный факт о себе." for i in range(1, 501)]
-CONFESSIONS = load_questions(BASE_DATA / "confessions.json", CONFESSION_FALLBACK)
-DARES = [
-    "Напиши в чат три любимые песни подряд.",
-    "Сделай комплимент любому человеку в чате.",
-    "Поставь эмодзи сердца в следующее сообщение.",
-    "Напиши капсом, что ты любишь k-pop.",
-    "Отправь смешной смайлик без объяснений.",
-    "Назови свой текущий вайб одним словом.",
-    "Признайся, какая группа у тебя сегодня в голове.",
-    "Напиши строку из любимой песни.",
-    "Поменяйся ником на 5 минут — если хочешь, конечно.",
-    "Опиши своё настроение тремя эмодзи."
-]
+ADVENTURES = load_adventures(Path(__file__).resolve().parents[1] / "data" / "adventures.json")
+CONFESSION_PATH = Path(__file__).resolve().parents[1] / "data" / "confession_questions.json"
+if CONFESSION_PATH.exists():
+    try:
+        import json
+        CONFESSION_QUESTIONS = json.loads(CONFESSION_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        CONFESSION_QUESTIONS = ["Расскажи свой самый кринжовый момент 😳"]
+else:
+    CONFESSION_QUESTIONS = ["Расскажи свой самый кринжовый момент 😳"]
+
+
+@dataclass
+class BottleGame:
+    chat_id: int
+    started_at: float
+    lobby_open: bool = True
+    participants: set[int] = field(default_factory=set)
+    message_id: int | None = None
+    spinning: bool = False
+    current_pair: tuple[int, int] | None = None
+
+
+BOTTLE_GAMES: dict[int, BottleGame] = {}
+
+
+def bottle_offer_keyboard(chat_id: int, spinner_id: int, target_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💋 Принять", callback_data=f"bottle:accept:{chat_id}:{spinner_id}:{target_id}")],
+            [InlineKeyboardButton(text="❌ Отказ", callback_data=f"bottle:decline:{chat_id}:{spinner_id}:{target_id}")],
+            [InlineKeyboardButton(text="🎭 Исповедь", callback_data=f"bottle:confess:{chat_id}:{spinner_id}:{target_id}")],
+        ]
+    )
+
+
+def _bottle_lobby_text(count: int) -> str:
+    return (
+        "╔═══════ ✦ ═══════╗\n"
+        "      🍾 Бутылочка 🍾\n"
+        "╚═══════ ✦ ═══════╝\n\n"
+        "✨ <b>До начала игры:</b> 1 минута\n"
+        f"👥 <b>Число участников:</b> {count}\n"
+        "💞 <b>Минимальное число участников:</b> 3\n\n"
+        "Чтобы войти в игру, напиши: <code>кинуть</code>\n"
+        "После набора любой участник может написать: <code>крутить</code>\n"
+        "Остановить игру может любой участник: <code>бутылочка стоп</code>"
+    )
+
+
+async def _refresh_bottle_lobby(bot: Bot, chat_id: int) -> None:
+    game = BOTTLE_GAMES.get(chat_id)
+    if not game or not game.message_id:
+        return
+    try:
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=game.message_id,
+            text=_bottle_lobby_text(len(game.participants)),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+
+async def _close_bottle_lobby(bot: Bot, chat_id: int) -> None:
+    await asyncio.sleep(60)
+    game = BOTTLE_GAMES.get(chat_id)
+    if not game:
+        return
+    game.lobby_open = False
+    if len(game.participants) < 3:
+        await bot.send_message(
+            chat_id,
+            f"💔 <b>Бутылочка отменена.</b>\nУчастников: <b>{len(game.participants)}</b>\nНужно минимум: <b>3</b>",
+            parse_mode="HTML",
+        )
+        BOTTLE_GAMES.pop(chat_id, None)
+        return
+    await bot.send_message(
+        chat_id,
+        f"💫 <b>Набор завершён!</b>\n👥 Участников: <b>{len(game.participants)}</b>\n"
+        "Теперь любой участник может написать <code>крутить</code> 🍾",
+        parse_mode="HTML",
+    )
+
+
+def _pick_confession() -> str:
+    try:
+        return random.choice(CONFESSION_QUESTIONS)
+    except Exception:
+        return "Расскажи свой самый кринжовый момент 😳"
+
+
+async def cmd_bottle_start(message: Message, bot: Bot, db: Database) -> None:
+    chat_id = message.chat.id
+    existing = BOTTLE_GAMES.get(chat_id)
+    if existing:
+        await message.reply("🍾 <b>Бутылочка уже идёт.</b>\nНельзя запускать новую, пока текущая не закончена или не будет остановлена командой <code>бутылочка стоп</code>.", parse_mode="HTML")
+        return
+    game = BottleGame(chat_id=chat_id, started_at=time.time())
+    game.participants.add(message.from_user.id)
+    BOTTLE_GAMES[chat_id] = game
+    sent = await message.reply(_bottle_lobby_text(1), parse_mode="HTML")
+    game.message_id = sent.message_id
+    asyncio.create_task(_close_bottle_lobby(bot, chat_id))
+
+
+async def cmd_bottle_join(message: Message, bot: Bot, db: Database) -> None:
+    chat_id = message.chat.id
+    game = BOTTLE_GAMES.get(chat_id)
+    if not game or not game.lobby_open:
+        return
+    if message.from_user.id in game.participants:
+        await message.reply("💞 Ты уже в бутылочке.", parse_mode="HTML")
+        return
+    game.participants.add(message.from_user.id)
+    await _refresh_bottle_lobby(bot, chat_id)
+    await message.reply(f"✨ {message.from_user.mention_html()} присоединился(ась) к игре!\n👥 Теперь участников: <b>{len(game.participants)}</b>", parse_mode="HTML")
+
+
+async def cmd_bottle_spin(message: Message, bot: Bot, db: Database) -> None:
+    chat_id = message.chat.id
+    game = BOTTLE_GAMES.get(chat_id)
+    if not game:
+        return await message.reply("💔 Сейчас бутылочка не запущена.", parse_mode="HTML")
+    if game.lobby_open:
+        return await message.reply("⏳ Идёт набор игроков. Подожди завершения минуты.", parse_mode="HTML")
+    if message.from_user.id not in game.participants:
+        return await message.reply("❌ Крутить может только участник игры.", parse_mode="HTML")
+    if game.spinning:
+        return await message.reply("🍾 Подожди, бутылочку уже крутят прямо сейчас.", parse_mode="HTML")
+    others = [uid for uid in game.participants if uid != message.from_user.id]
+    if not others:
+        return await message.reply("💔 Недостаточно участников.", parse_mode="HTML")
+    game.spinning = True
+    target_id = random.choice(others)
+    game.current_pair = (message.from_user.id, target_id)
+
+    try:
+        target_member = await bot.get_chat_member(chat_id, target_id)
+        target_name = target_member.user.mention_html()
+    except Exception:
+        target_name = display_name({"id": target_id})
+
+    spinner_name = message.from_user.mention_html()
+    anim = await message.reply("🍾 <b>Бутылочка крутится...</b>", parse_mode="HTML")
+    frames = ["🫧 ◜", "🫧 ◠", "🫧 ◝", "🫧 ◞", "🫧 ◡"]
+    for frame in frames * 2:
+        await asyncio.sleep(0.45)
+        try:
+            await anim.edit_text(f"{frame}\n<b>Бутылочка крутится...</b>", parse_mode="HTML")
+        except Exception:
+            pass
+
+    await anim.edit_text(
+        f"💘 <b>Бутылочка остановилась!</b>\n\n"
+        f"🍾 Крутил(а): {spinner_name}\n"
+        f"💞 Выпал(а): {target_name}\n\n"
+        f"{target_name}, принимаешь поцелуй?",
+        parse_mode="HTML",
+        reply_markup=bottle_offer_keyboard(chat_id, message.from_user.id, target_id),
+    )
+
+
+async def cmd_bottle_stop(message: Message, bot: Bot, db: Database) -> None:
+    chat_id = message.chat.id
+    game = BOTTLE_GAMES.get(chat_id)
+    if not game:
+        return await message.reply("💔 Сейчас бутылочка не запущена.", parse_mode="HTML")
+    if message.from_user.id not in game.participants:
+        return await message.reply("❌ Остановить игру может только участник бутылочки.", parse_mode="HTML")
+    BOTTLE_GAMES.pop(chat_id, None)
+    await message.reply(
+        f"🛑 <b>Игра «Бутылочка» остановлена.</b>\n"
+        f"💫 По просьбе: {message.from_user.mention_html()}",
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data.startswith("bottle:"))
+async def bottle_callback(callback: CallbackQuery, bot: Bot) -> None:
+    parts = callback.data.split(":")
+    if len(parts) != 5:
+        return await callback.answer("Кнопка устарела", show_alert=True)
+    _, action, chat_id_s, spinner_id_s, target_id_s = parts
+    chat_id = int(chat_id_s)
+    spinner_id = int(spinner_id_s)
+    target_id = int(target_id_s)
+    game = BOTTLE_GAMES.get(chat_id)
+    if not game or not game.current_pair or game.current_pair != (spinner_id, target_id):
+        return await callback.answer("Эта бутылочка уже неактуальна 💔", show_alert=True)
+    if callback.from_user.id != target_id:
+        return await callback.answer("Эта кнопка не для тебя 💅", show_alert=True)
+
+    spinner_name = display_name({"id": spinner_id, "username": bot.db.get_user(spinner_id)["username"] if bot.db.get_user(spinner_id) else None})
+    target_name = callback.from_user.mention_html()
+
+    if action == "accept":
+        text = (
+            f"💋 <b>Поцелуй принят!</b>\n\n"
+            f"🍾 {spinner_name}\n"
+            f"💞 {target_name}\n\n"
+            "✨ Можете крутить дальше командой <code>крутить</code>"
+        )
+        await callback.message.edit_text(text, parse_mode="HTML")
+        await callback.answer("Принято 💕")
+    elif action == "decline":
+        text = (
+            f"💔 <b>{target_name} отказался(ась).</b>\n"
+            "🍾 Игра продолжается — можно снова написать <code>крутить</code>"
+        )
+        await callback.message.edit_text(text, parse_mode="HTML")
+        await callback.answer("Отказ отправлен")
+    else:
+        question = _pick_confession()
+        text = (
+            f"🎭 <b>{target_name} выбирает исповедь!</b>\n\n"
+            f"❓ {escape(question)}\n\n"
+            "🍾 После ответа можно снова писать <code>крутить</code>"
+        )
+        await callback.message.edit_text(text, parse_mode="HTML")
+        await callback.answer("Исповедь выбрана")
+
+    if game:
+        game.spinning = False
+        game.current_pair = None
 
 
 def _status_ok_for_relationship(row) -> bool:
@@ -123,6 +334,20 @@ async def handle_all_messages(message: Message, bot: Bot) -> None:
     if not command:
         return
 
+    full_text = text.strip().lower()
+    if full_text == "бутылочка":
+        await cmd_bottle_start(message, bot, db)
+        return
+    if full_text == "бутылочка стоп":
+        await cmd_bottle_stop(message, bot, db)
+        return
+    if full_text == "кинуть":
+        await cmd_bottle_join(message, bot, db)
+        return
+    if full_text == "крутить":
+        await cmd_bottle_spin(message, bot, db)
+        return
+
     if command == "магазин" and args and args[0].lower() == "купить":
         await cmd_buy_by_category(message, bot, db, "shop", args[1:] if len(args) > 1 else [])
         return
@@ -140,9 +365,6 @@ async def handle_all_messages(message: Message, bot: Bot) -> None:
         return
     if command == "гача" and args and args[0].lower() == "вх":
         await cmd_gacha(message, bot, db, elite=True)
-        return
-    if command == "правда" and len(args) >= 2 and args[0].lower() == "или" and args[1].lower() == "действие":
-        await cmd_truth_or_dare(message, bot, db)
         return
     if command == "дети":
         if not args:
@@ -227,12 +449,6 @@ async def handle_all_messages(message: Message, bot: Bot) -> None:
         "шип": cmd_ship,
         "кто": cmd_who,
         "ктоя": cmd_whoami,
-        "измерить": cmd_measure,
-        "казино": cmd_casino,
-        "кнб": cmd_rps,
-        "бутылочка": cmd_bottle,
-        "дуэль": cmd_duel,
-        "исповедь": cmd_confession,
     }
     handler = handlers.get(command)
     if handler:
@@ -1227,133 +1443,3 @@ async def cmd_whoami(message: Message, bot: Bot, db: Database) -> None:
         return
     chosen = random.choice(rows)
     await message.reply(f"<b>🎲 Сегодня это:</b> {display_name({'id': chosen['user_id'], 'username': chosen['username']})}", parse_mode='HTML')
-
-
-async def cmd_measure(message: Message, bot: Bot, db: Database) -> None:
-    target, _ = await resolve_target_and_strip(message, bot)
-    target_name = display_name(target) if target else display_name(message.from_user)
-    size = random.randint(1, 35)
-    await message.reply(f"<b>📏 У {target_name} рандом: {size} см</b>", parse_mode='HTML')
-
-
-async def cmd_casino(message: Message, bot: Bot, db: Database) -> None:
-    _, args = parse_command(message.text)
-    if not args:
-        await message.reply("<b>💡 Формат:</b> <code>казино сумма</code>")
-        return
-    try:
-        amount = int(args[0])
-    except ValueError:
-        await message.reply("<b>😿 Сумма должна быть числом.</b>")
-        return
-    if amount <= 0:
-        await message.reply("<b>😿 Сумма должна быть больше 0.</b>")
-        return
-    user = db.get_user(message.from_user.id)
-    if not user or user['balance'] < amount:
-        await message.reply("<b>😿 Недостаточно ВРК.</b>")
-        return
-    db.add_balance(message.from_user.id, -amount)
-    msg = await message.reply("<b>🎰 Казино запускается...</b>", parse_mode='HTML')
-    frames = [
-        "🍒 | 💎 | 7️⃣",
-        "🍋 | 💎 | 7️⃣",
-        "⭐ | 7️⃣ | 💎",
-        "7️⃣ | 7️⃣ | 7️⃣",
-    ]
-    for frame in frames[:-1]:
-        await asyncio.sleep(0.6)
-        await msg.edit_text(f"<b>🎰 Казино</b>\n\n{frame}", parse_mode='HTML')
-    outcome = random.randint(1, 100)
-    if outcome <= 40:
-        win = 0
-        result = "💸 Проигрыш..."
-        frame = random.choice(frames[:-1])
-    elif outcome <= 70:
-        win = amount
-        result = "🫧 Возврат ставки"
-        frame = random.choice(frames[:-1])
-    elif outcome <= 90:
-        win = amount * 2
-        result = "🎉 x2"
-        frame = random.choice(frames[:-1])
-    elif outcome <= 98:
-        win = amount * 3
-        result = "🌟 x3"
-        frame = random.choice(frames[:-1])
-    else:
-        win = amount * 5
-        result = "👑 ДЖЕКПОТ x5"
-        frame = frames[-1]
-    if win:
-        db.add_balance(message.from_user.id, win)
-    await asyncio.sleep(0.6)
-    await msg.edit_text(f"<b>🎰 Казино</b>\n\n{frame}\n\nСтавка: {amount} ВРК\n{result}\nВыигрыш: <b>{win} ВРК</b>", parse_mode='HTML')
-
-
-async def cmd_rps(message: Message, bot: Bot, db: Database) -> None:
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🪨 Камень", callback_data=f"rps:{message.from_user.id}:камень"),
-        InlineKeyboardButton(text="✂️ Ножницы", callback_data=f"rps:{message.from_user.id}:ножницы"),
-        InlineKeyboardButton(text="📄 Бумага", callback_data=f"rps:{message.from_user.id}:бумага"),
-    ]])
-    await message.reply("<b>✊ КНБ</b>\nВыбери ход:", parse_mode='HTML', reply_markup=kb)
-
-
-async def cmd_bottle(message: Message, bot: Bot, db: Database) -> None:
-    users = [u for u in db.get_chat_users(message.chat.id) if u['user_id'] != bot.id]
-    if len(users) < 2:
-        await message.reply("<b>😿 Для бутылочки нужно хотя бы 2 участника чата.</b>", parse_mode='HTML')
-        return
-    first, second = random.sample(users, 2)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="💋 поцеловать", callback_data=f"bottle:{first['user_id']}:kiss:{second['user_id']}"),
-        InlineKeyboardButton(text="❌ отказаться", callback_data=f"bottle:{first['user_id']}:refuse:{second['user_id']}"),
-    ]])
-    await message.reply(
-        f"<b>🍾 Бутылочка остановилась!</b>\n{display_name({'id': first['user_id'], 'username': first['username']})} → {display_name({'id': second['user_id'], 'username': second['username']})}\n\n<b>Что сделать?</b>",
-        parse_mode='HTML',
-        reply_markup=kb,
-    )
-
-
-async def cmd_truth_or_dare(message: Message, bot: Bot, db: Database) -> None:
-    users = [u for u in db.get_chat_users(message.chat.id) if u['user_id'] != bot.id]
-    if not users:
-        await message.reply("<b>😿 В чате пока нет игроков.</b>", parse_mode='HTML')
-        return
-    chosen = random.choice(users)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="😏 Правда", callback_data=f"toa:{chosen['user_id']}:truth"),
-        InlineKeyboardButton(text="🔥 Действие", callback_data=f"toa:{chosen['user_id']}:dare"),
-    ]])
-    await message.reply(
-        f"<b>🎯 Ходит:</b> {display_name({'id': chosen['user_id'], 'username': chosen['username']})}\nВыбирай:",
-        parse_mode='HTML',
-        reply_markup=kb,
-    )
-
-
-async def cmd_duel(message: Message, bot: Bot, db: Database) -> None:
-    target, _ = await resolve_target_and_strip(message, bot)
-    if not target:
-        await message.reply("<b>💡 Формат:</b> <code>дуэль @user</code> или ответом.", parse_mode='HTML')
-        return
-    if target['id'] == message.from_user.id:
-        await message.reply("<b>😹 Дуэль с собой не засчитывается.</b>", parse_mode='HTML')
-        return
-    pid = db.create_proposal(message.chat.id, message.from_user.id, target['id'], 'duel')
-    await message.reply(
-        f"<b>⚔ {display_name(message.from_user)} вызывает {display_name(target)} на дуэль!</b>",
-        parse_mode='HTML',
-        reply_markup=proposal_keyboard(pid),
-    )
-
-
-async def cmd_confession(message: Message, bot: Bot, db: Database) -> None:
-    target, _ = await resolve_target_and_strip(message, bot)
-    question = random.choice(CONFESSIONS)
-    if target:
-        await message.reply(f"<b>🤫 Исповедь для {display_name(target)}</b>\n{escape(question)}", parse_mode='HTML')
-    else:
-        await message.reply(f"<b>🤫 Исповедь</b>\n{escape(question)}", parse_mode='HTML')

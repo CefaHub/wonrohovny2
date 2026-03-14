@@ -37,30 +37,8 @@ RARITY_SELL_PRICE = {"обычная": 60, "редкая": 180, "эпическ�
 
 
 
-def _fallback_adventures() -> list[dict]:
-    base = []
-    for i in range(1, 51):
-        base.append({"id": i, "kind": "concert" if i % 2 == 0 else "hater", "text": f"Событие #{i}: ты пережил(а) насыщенный день в мире айдолов.", "vrk": 20 + (i % 5) * 10, "vh": 1 if i % 10 == 0 else 0, "rep": (i % 5) - 1, "exp": 1 + (i % 3)})
-    return base
-
-
 def load_adventures(path: str | Path) -> list[dict]:
-    p = Path(path)
-    if not p.exists():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        data = _fallback_adventures()
-        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        return data
-    return json.loads(p.read_text(encoding="utf-8"))
-
-
-def load_questions(path: str | Path, fallback: list[str]) -> list[str]:
-    p = Path(path)
-    if not p.exists():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(fallback, ensure_ascii=False, indent=2), encoding="utf-8")
-        return fallback
-    return json.loads(p.read_text(encoding="utf-8"))
+    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 

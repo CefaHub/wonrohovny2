@@ -7,7 +7,7 @@ from aiogram import Bot, F, Router
 from aiogram.types import CallbackQuery
 
 from database import Database
-from utils import display_name, escape
+from utils import display_name
 
 router = Router(name="callbacks")
 
@@ -43,11 +43,6 @@ async def proposal_callback(callback: CallbackQuery, bot: Bot) -> None:
     elif ptype == "marriage":
         db.set_relationship(initiator["user_id"], target["user_id"], "married")
         text = f"<b>💍 Теперь {display_name({'id': initiator['user_id'], 'username': initiator['username']})} и {display_name({'id': target['user_id'], 'username': target['username']})} в браке!</b>"
-    elif ptype == "duel":
-        winner = initiator if __import__('random').randint(0,1) == 0 else target
-        reward = 50
-        db.add_balance(winner['user_id'], reward)
-        text = f"<b>⚔ Дуэль!</b>\nПобедил(а): {display_name({'id': winner['user_id'], 'username': winner['username']})}\nНаграда: <b>{reward} ВРК</b>"
     elif ptype == "sex":
         end_time = (datetime.now() + timedelta(seconds=bot.config.sex_duration_seconds)).isoformat()
         db.create_process(proposal["chat_id"], initiator["user_id"], "sex", end_time, target["user_id"], None)
@@ -112,58 +107,3 @@ async def store_buy_callback(callback: CallbackQuery, bot: Bot) -> None:
     db.add_balance(callback.from_user.id, -item["price"], item["currency"])
     db.add_inventory_item(callback.from_user.id, item["name"], 1)
     await callback.answer(f"Куплено: {item['name']}", show_alert=True)
-
-
-@router.callback_query(F.data.startswith("rps:"))
-async def rps_callback(callback: CallbackQuery, bot: Bot) -> None:
-    _, allowed_uid, choice = callback.data.split(":")
-    if callback.from_user.id != int(allowed_uid):
-        await callback.answer("Эта кнопка не для тебя 💅", show_alert=True)
-        return
-    bot_choice = __import__('random').choice(["камень", "ножницы", "бумага"])
-    result = "🤝 Ничья"
-    wins = {("камень", "ножницы"), ("ножницы", "бумага"), ("бумага", "камень")}
-    if (choice, bot_choice) in wins:
-        result = "🏆 Победа"
-        bot.db.add_balance(callback.from_user.id, 30)
-    elif choice != bot_choice:
-        result = "💥 Поражение"
-    await callback.message.edit_text(f"<b>✊ КНБ</b>\nТы: {choice}\nБот: {bot_choice}\n{result}", parse_mode='HTML')
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("bottle:"))
-async def bottle_callback(callback: CallbackQuery, bot: Bot) -> None:
-    parts = callback.data.split(":")
-    _, actor_id, action, target_id = parts
-    actor_id = int(actor_id)
-    target_id = int(target_id)
-    if callback.from_user.id != actor_id:
-        await callback.answer("Решение принимает только тот, на кого выпала бутылочка 💅", show_alert=True)
-        return
-    actor = bot.db.get_user(actor_id)
-    target = bot.db.get_user(target_id)
-    if not actor or not target:
-        await callback.answer("Профиль не найден", show_alert=True)
-        return
-    if action == 'kiss':
-        text = f"<b>💋 {display_name({'id': actor['user_id'], 'username': actor['username']})} целует {display_name({'id': target['user_id'], 'username': target['username']})}</b>"
-    else:
-        from handlers.commands import CONFESSIONS
-        question = __import__('random').choice(CONFESSIONS)
-        text = f"<b>❌ Отказ!</b>\nТеперь правда: {escape(question)}"
-    await callback.message.edit_text(text, parse_mode='HTML')
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("toa:"))
-async def toa_callback(callback: CallbackQuery, bot: Bot) -> None:
-    _, allowed_uid, mode = callback.data.split(":")
-    if callback.from_user.id != int(allowed_uid):
-        await callback.answer("Сейчас ход не твой 💅", show_alert=True)
-        return
-    from handlers.commands import CONFESSIONS, DARES
-    question = __import__('random').choice(CONFESSIONS if mode == 'truth' else DARES)
-    title = '😏 Правда' if mode == 'truth' else '🔥 Действие'
-    await callback.message.edit_text(f"<b>{title}</b>\n{escape(question)}", parse_mode='HTML')
-    await callback.answer()
